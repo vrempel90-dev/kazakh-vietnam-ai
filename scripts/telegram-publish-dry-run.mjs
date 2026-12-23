@@ -16,6 +16,7 @@ import { buildCountryDigests } from "./telegram-digest.mjs";
 import { describeSchedule, resolvePublicationWindow } from "./telegram-schedule.mjs";
 import { runTelegramPublication } from "./telegram-publish-run.mjs";
 import { parsePublishTargets } from "./telegram-publisher.mjs";
+import { currentFeed } from "./offer-lifecycle.mjs";
 
 const args = process.argv.slice(2);
 const printDigests = args.includes("--print");
@@ -25,8 +26,8 @@ const feedPath = resolve(
 );
 
 const feed = JSON.parse(await readFile(feedPath, "utf8"));
-const flights = Array.isArray(feed?.flights) ? feed.flights : [];
 const now = new Date();
+const { flights } = currentFeed(feed, now);
 
 console.log("Feed:", feedPath);
 console.log("Generated at:", feed?.generatedAt || "unknown", "| mode:", feed?.mode || "unknown");

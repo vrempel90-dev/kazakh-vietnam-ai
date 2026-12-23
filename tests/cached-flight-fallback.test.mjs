@@ -1,56 +1,38 @@
 import assert from "node:assert/strict";
-import { selectCachedFallbackFlights } from "../scripts/cached-flight-fallback.mjs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const now = new Date("2026-09-27T07:30:00.000Z");
-const existing = {
-  generatedAt: "2026-09-25T14:27:01.514Z",
-  flights: [
-    {
-      id: "valid",
-      from: "Алматы",
-      to: "Нячанг",
-      departureDate: "2026-09-29",
-      returnDate: "2026-10-06",
-      price: 179000,
-      trip: "RT",
-      seats: "Наличие уточняется",
-      updatedAt: "2026-09-25T09:00:02.799Z"
-    },
-    {
-      id: "today",
-      from: "Алматы",
-      to: "Пхукет",
-      departureDate: "2026-09-27",
-      price: 170000,
-      trip: "OW",
-      updatedAt: "2026-09-25T09:00:02.799Z"
-    },
-    {
-      id: "bad-route",
-      from: "Rt Астана-камрань",
-      to: "Астана Air Astana",
-      departureDate: "2026-09-29",
-      price: 188000,
-      trip: "OW",
-      updatedAt: "2026-09-25T09:00:02.799Z"
-    },
-    {
-      id: "too-old",
-      from: "Астана",
-      to: "Санья",
-      departureDate: "2026-10-01",
-      price: 190000,
-      trip: "OW",
-      updatedAt: "2026-09-20T09:00:02.799Z"
-    }
-  ]
-};
-
-const flights = selectCachedFallbackFlights(existing, { now, maxAgeHours: 72, ttlHours: 6 });
-assert.deepEqual(flights.map(item => item.id), ["valid"]);
-assert.equal(flights[0].cachedFallback, true);
-assert.equal(flights[0].verificationNote, "Цена и наличие требуют подтверждения");
-assert.equal(flights[0].offset, 2);
-assert.equal(flights[0].expiresAt, "2026-09-27T13:30:00.000Z");
-
-console.log("Cached fallback keeps only recent future customer offers and marks them for confirmation: passed");
+// Exercise both the CLI and the child-to-server snapshot. Never access Telegram.
+const dir = await mkdtemp(join(tmpdir(), "charter-fallback-"));
+const path = join(dir, "flights.json");
+Object.assign(process.env, {
+  ALLOW_CACHED_FALLBACK: "true", TELEGRAM_DISCOVERY_ENABLED: "false",
+  TELEGRAM_LARGE_CHANNELS_ONLY: "false", TELEGRAM_PUBLISH_ENABLED: "false",
+  TELEGRAM_SOURCE_CHANNELS: "", FLIGHT_FEED_OUTPUT: path, SOURCE_STATUS_PATH: join(dir, "status.json")
+});
+let snapshot;
+process.send = value => { snapshot = value; };
+const now = Date.now();
+const day = new Date(now + 3 * 86400000).toISOString().slice(0, 10).split("-").reverse().join(".");
+const post = '<div class="tgme_widget_message_wrap"><div data-post="partner/7">' +
+  '<div class="tgme_widget_message_text">Алматы → Нячанг<br>' + day + ' — 150 000 ₸</div>' +
+  '<time datetime="' + new Date(now - 60000).toISOString() + '"></time></div></div>';
+try {
+  await writeFile(path, JSON.stringify({ flights: [{ id: "stale" }] }));
+  globalThis.fetch = async url => new Response(url.endsWith("/bilettu") ? post : "");
+  await import("../scripts/sync-all-sources.mjs?active");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(data.flights.length, 1);
+  assert.equal(data.flights[0].price, 150000);
+  assert.equal(snapshot.suppliers[data.flights[0].id], "bilettu");
+  assert.ok(!/sourceIds|supplierHandle|bilettu|sourcePrice|externalId|postId/.test(JSON.stringify(data)));
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  await import("../scripts/sync-all-sources.mjs?unavailable");
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")).flights, []);
+  assert.deepEqual(snapshot.feed.flights, []);
+  assert.deepEqual(snapshot.suppliers, {});
+  console.log("No cached reissue during outages, no supplier identifiers in customer JSON: passed");
+} finally {
+  await rm(dir, { recursive: true, force: true });
+}

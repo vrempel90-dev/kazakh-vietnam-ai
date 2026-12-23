@@ -346,6 +346,19 @@ function renderPart({ country, blocks, entries, partIndex, partCount }) {
   const legend = legendLines(entries);
   const parts = [header(country, partIndex, partCount), ...blocks];
   if (legend.length) parts.push(legend.join("\n"));
+  // If an entire part disappears we do not overwrite the historical post.
+  // Keep source times visible even on a forwarded or older copy.
+  const stamps = entries.map(entry => Date.parse(entry.flight.publishedAt)).filter(Number.isFinite);
+  if (stamps.length) {
+    const stamp = ms => {
+      const { date, hour, minute } = localClock(new Date(ms));
+      return date.split("-").reverse().join(".") + " "
+        + String(hour).padStart(2, "0") + ":" + String(minute).padStart(2, "0");
+    };
+    const first = stamp(Math.min(...stamps));
+    const last = stamp(Math.max(...stamps));
+    parts.push("Объявления от " + first + (first === last ? "" : " – " + last) + " (Алматы)");
+  }
   parts.push(FOOTER_TEXT);
   return parts.join("\n\n");
 }

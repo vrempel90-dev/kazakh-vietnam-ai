@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowLeftIcon,
   BellIcon,
@@ -30,6 +30,7 @@ type Trip = "OW" | "RT";
 type TelegramWebApp = {
   initData?: string;
   ready?: () => void;
+  openLink?: (url: string) => void;
   expand?: () => void;
   setHeaderColor?: (color: string) => void;
   setBackgroundColor?: (color: string) => void;
@@ -61,6 +62,8 @@ type Flight = {
   seats: string;
   airline?: string;
   departureDate?: string;
+  departureTime?: string;
+  baggage?: string;
   returnDate?: string;
   publishedAt?: string;
   updatedAt?: string;
@@ -71,6 +74,7 @@ type Flight = {
 
 type FlightFeed = {
   generatedAt?: string;
+  validUntil?: string;
   mode?: string;
   rates?: {
     USD_KZT?: number;
@@ -200,7 +204,8 @@ const flightIso = (flight: Flight) => flight.departureDate || isoAt(flight.offse
 
 const flightDate = (flight: Flight) => {
   const date = new Date(flightIso(flight) + "T12:00:00");
-  return date.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }).replace(".", "");
+  return date.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }).replace(".", "")
+    + (flight.departureTime ? " " + flight.departureTime : "");
 };
 
 const daysUntil = (flight: Flight) => {
@@ -212,22 +217,17 @@ const daysUntil = (flight: Flight) => {
 
 const offerPublishedAt = (flight: Flight) => flight.publishedAt || flight.updatedAt;
 
-const offerExpiresAt = (flight: Flight) => {
-  if (flight.expiresAt) return flight.expiresAt;
-  const base = offerPublishedAt(flight);
-  if (!base) return undefined;
-  const date = new Date(base);
-  if (Number.isNaN(date.getTime())) return undefined;
-  date.setHours(date.getHours() + 24);
-  return date.toISOString();
-};
+const isOfferActive = (flight: Flight, nowMs: number) =>
+  !flight.cachedFallback && Boolean(flight.departureDate)
+    && Date.parse(flight.expiresAt || "") > nowMs && Date.parse(flight.publishedAt || "") <= nowMs;
 
-const isOfferActive = (flight: Flight, nowMs: number) => {
-  const expiresAt = offerExpiresAt(flight);
-  if (!expiresAt) return true;
-  const expiry = new Date(expiresAt).getTime();
-  return Number.isNaN(expiry) || expiry > nowMs;
-};
+const unchanged = (before: Flight, after: Flight) =>
+  before.id === after.id && before.price === after.price && before.seats === after.seats
+  && before.departureTime === after.departureTime && before.baggage === after.baggage
+  && before.airline === after.airline;
+
+const passengerLimit = (flight: Flight) =>
+  /последн/iu.test(flight.seats) ? 1 : Math.min(8, Number(flight.seats?.match(/^\d+/)?.[0] ?? 8));
 
 const publishedLabel = (flight: Flight) => {
   const value = offerPublishedAt(flight);
@@ -235,20 +235,6 @@ const publishedLabel = (flight: Flight) => {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "при синхронизации";
   return date.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-};
-
-const expiryLabel = (flight: Flight, nowMs: number) => {
-  const value = offerExpiresAt(flight);
-  if (!value) return "по актуальности источника";
-  const diff = new Date(value).getTime() - nowMs;
-  if (!Number.isFinite(diff)) return "по актуальности источника";
-  if (diff <= 0) return "истекло";
-  const minutes = Math.ceil(diff / 60000);
-  if (minutes < 60) return "через " + minutes + " мин";
-  const hours = Math.ceil(minutes / 60);
-  if (hours < 24) return "через " + hours + " ч";
-  const days = Math.ceil(hours / 24);
-  return "через " + days + (days === 1 ? " день" : days < 5 ? " дня" : " дней");
 };
 
 const readList = (key: string): string[] => {
@@ -294,7 +280,7 @@ export default function Prototype() {
   );
   const [favorites, setFavorites] = useState<string[]>(() => readList("charter-favorites"));
   const [alerts, setAlerts] = useState<string[]>(() => readList("charter-route-alerts"));
-  const [feedMode, setFeedMode] = useState<"loading" | "live" | "cached" | "demo" | "error">("loading");
+  const [feedMode, setFeedMode] = useState<"loading" | "live" | "demo" | "error">("loading");
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [rates, setRates] = useState<{ USD_KZT?: number; EUR_KZT?: number; updatedAt?: string }>({});
   const [toast, setToast] = useState("");
@@ -309,29 +295,62 @@ export default function Prototype() {
   const [adminSyncRunning, setAdminSyncRunning] = useState(false);
   const previewMode = new URLSearchParams(window.location.search).get("preview") === "1";
 
+  const [checking, setChecking] = useState(false);
+  const [validUntil, setValidUntil] = useState(0);
+  const pendingCheck = useRef<AbortController | null>(null);
+  const requestNumber = useRef(0);
+
   const refreshFlights = useCallback(async () => {
+    const request = ++requestNumber.current;
     try {
-      const response = await fetch("/flights.json?ts=" + Date.now(), { cache: "no-store" });
+      const response = await fetch("/flights.json?ts=" + Date.now(), {
+        cache: "no-store", signal: AbortSignal.timeout(12000)
+      });
       if (!response.ok) throw new Error("Flight feed HTTP " + response.status);
       const payload = await response.json() as FlightFeed;
-      const next = Array.isArray(payload.flights)
-        ? payload.flights.filter((item): item is Flight => Boolean(item && item.id && item.from && item.to && Number.isFinite(item.price)))
-        : [];
-      setFlights(next);
+      if (request !== requestNumber.current) return;
+      const now = Date.now();
+      const deadline = Date.parse(payload.validUntil || "");
+      const generated = Date.parse(payload.generatedAt || "");
+      if (payload.mode !== "telegram-public-only" || !(deadline > now) || !(generated <= now)
+          || !Array.isArray(payload.flights)) throw new Error("Unavailable flight feed");
+      setNowTick(now);
+      setValidUntil(deadline);
+      setFlights(payload.flights.filter(item => item?.id && item.from && item.to
+        && Number.isFinite(item.price) && item.price > 0 && isOfferActive(item, now)));
       setRates(payload.rates || {});
-      setFeedMode(payload.mode === "demo" ? "demo" : payload.mode === "cached-sale-price" ? "cached" : "live");
-      const generated = payload.generatedAt ? new Date(payload.generatedAt) : new Date();
-      setLastUpdated(Number.isNaN(generated.getTime()) ? new Date() : generated);
+      setFeedMode("live");
+      setLastUpdated(new Date(generated));
     } catch {
-      setFeedMode("error");
+      if (request !== requestNumber.current) return;
+      setFlights(previewMode ? fallbackFlights : []);
+      setFeedMode(previewMode ? "demo" : "error");
+      setLastUpdated(null);
+      setValidUntil(0);
     }
-  }, []);
+  }, [previewMode]);
 
   useEffect(() => {
     void refreshFlights();
+    const onVisible = () => {
+      if (!document.hidden) {
+        setNowTick(Date.now());
+        void refreshFlights();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
     const timer = window.setInterval(() => void refreshFlights(), 60_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+    };
   }, [refreshFlights]);
+
+  useEffect(() => {
+    if (feedMode !== "error") return;
+    const timer = window.setInterval(() => void refreshFlights(), 10000);
+    return () => window.clearInterval(timer);
+  }, [feedMode, refreshFlights]);
 
   useEffect(() => {
     const webApp = window.Telegram?.WebApp;
@@ -344,17 +363,11 @@ export default function Prototype() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNowTick(Date.now()), 60_000);
+    const timer = window.setInterval(() => setNowTick(Date.now()), 10000);
     return () => window.clearInterval(timer);
   }, []);
 
-  useEffect(() => {
-    if (selected && !isOfferActive(selected, nowTick)) {
-      setSelected(null);
-      if (screen === "booking") setScreen("flights");
-      setToast("Предложение уже ушло из ленты");
-    }
-  }, [selected, nowTick, screen]);
+  useEffect(() => () => pendingCheck.current?.abort(), [screen, selected]);
 
   useEffect(() => localStorage.setItem("charter-favorites", JSON.stringify(favorites)), [favorites]);
   useEffect(() => localStorage.setItem("charter-route-alerts", JSON.stringify(alerts)), [alerts]);
@@ -371,7 +384,7 @@ export default function Prototype() {
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer " + auth,
-        ...(options.headers || {})
+        ...options.headers
       }
     });
     if (response.status === 401 || response.status === 403) throw new Error("Нет доступа к админ-панели");
@@ -499,10 +512,20 @@ export default function Prototype() {
     return { ...rule, scope: { offerId: current.offerId || "" } };
   };
 
-  const activeFlights = useMemo(
-    () => flights.filter(flight => isOfferActive(flight, nowTick)),
-    [flights, nowTick],
-  );
+  const activeFlights = useMemo(() => {
+    if (previewMode && feedMode === "demo") return flights;
+    return validUntil > nowTick ? flights.filter(flight => isOfferActive(flight, nowTick)) : [];
+  }, [flights, nowTick, validUntil, feedMode, previewMode]);
+
+  useEffect(() => {
+    if (!selected || screen !== "booking") return;
+    if (!activeFlights.some(flight => unchanged(selected, flight))) {
+      pendingCheck.current?.abort();
+      setSelected(null);
+      setScreen("flights");
+      setToast(feedMode === "error" ? "Нет свежих данных. Попробуйте ещё раз." : "Предложение изменилось или снято с продажи");
+    }
+  }, [selected, activeFlights, screen, feedMode]);
 
   const departureCities = useMemo(
     () => ["Все", ...Array.from(new Set(activeFlights.map(flight => flight.from))).sort((a, b) => a.localeCompare(b, "ru"))],
@@ -562,23 +585,67 @@ export default function Prototype() {
 
   const openManager = (flight: Flight, message = managerMessage(flight)) => {
     const phone = String(import.meta.env.VITE_MANAGER_WHATSAPP || DEFAULT_MANAGER_WHATSAPP).replace(/\D/g, "");
-    window.open("https://wa.me/" + phone + "?text=" + encodeURIComponent(message), "_blank", "noopener,noreferrer");
+    const url = "https://wa.me/" + phone + "?text=" + encodeURIComponent(message);
+    const webApp = window.Telegram?.WebApp;
+    if (webApp?.openLink) webApp.openLink(url);
+    else window.open(url, "_self", "noopener,noreferrer");
   };
 
   const chooseFlight = (flight: Flight) => {
+    if (feedMode !== "live" || !isOfferActive(flight, Date.now()) || Date.now() >= validUntil) {
+      setToast(feedMode === "demo" ? "Демонстрационный рейс" : "Обновляем предложения…");
+      void refreshFlights();
+      return;
+    }
+    const total = Math.min(passengers, passengerLimit(flight));
+    setPassengers(total);
+    setAdults(Math.min(adults, total));
+    setChildren(Math.max(0, total - adults));
     setSelected(flight);
     setApplicationPrepared(false);
     setScreen("booking");
   };
 
-  const submitApplication = (event: FormEvent<HTMLFormElement>) => {
+  const submitApplication = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!selected || !customerName.trim() || !/^\+?\d{10,15}$/.test(customerPhone.replace(/[\s()-]/g, ""))) {
       setToast("Проверьте имя и номер телефона");
       return;
     }
+    if (pendingCheck.current) return;
+    const controller = new AbortController();
+    pendingCheck.current = controller;
+    setChecking(true);
+    setApplicationPrepared(false);
+    try {
+      const response = await fetch("/api/flights/check?id=" + encodeURIComponent(selected.id), {
+        cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+      });
+      if (!response.ok) throw new Error("Verification unavailable");
+      const check = await response.json();
+      if (controller.signal.aborted) return;
+      if (typeof check.available !== "boolean") throw new Error("Invalid verification");
+      if (!check.available || !check.offer || !unchanged(selected, check.offer)
+          || !isOfferActive(selected, Date.now()) || Date.now() >= validUntil) {
+        setFlights(current => current.filter(flight => flight.id !== selected.id));
+        setSelected(null);
+        setScreen("flights");
+        setToast("Предложение изменилось или снято с продажи");
+        void refreshFlights();
+        return;
+      }
+    } catch {
+      if (!controller.signal.aborted) setToast("Не удалось проверить рейс. Повторите попытку.");
+      return;
+    } finally {
+      if (pendingCheck.current === controller) {
+        pendingCheck.current = null;
+        setChecking(false);
+      }
+    }
     const message = [
       "Новая заявка ✈️",
+      "Прошу подтвердить цену и наличие мест.",
       "",
       "Направление: " + flightRoute(selected),
       "Дата: " + flightDate(selected),
@@ -702,11 +769,11 @@ export default function Prototype() {
 
             <div className="sync-line">
               <span className={"live-dot " + feedMode} />
-              <span>{feedMode === "live" ? "Рейсы обновляются автоматически" : feedMode === "cached" ? "Последние доступные данные по рейсам" : "Резервные данные"}</span>
+              <span>{feedMode === "live" ? "Цену и места уточнит менеджер" : feedMode === "demo" ? "Демонстрационные данные" : feedMode === "loading" ? "Обновляем рейсы…" : "Нет свежих данных"}</span>
               {lastUpdated && <small>{lastUpdated.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</small>}
             </div>
 
-            <div className="chat-message found-message"><span>Найдено {filtered.length} подходящих вариантов</span><span aria-hidden="true">✈️</span></div>
+            <div className="chat-message found-message"><span>Подходящих вариантов — {filtered.length}</span><span aria-hidden="true">✈️</span></div>
 
             {filtered.length ? (
               <>
@@ -717,7 +784,7 @@ export default function Prototype() {
               <section className="empty-state">
                 <MagnifyingGlassIcon />
                 <strong>{tab === "mine" ? "Нет сохранённых направлений" : activeFlights.length === 0 && feedMode === "live" ? "Актуальных рейсов пока нет" : "Рейсы не найдены"}</strong>
-                <p>{tab === "mine" ? "Добавьте понравившийся рейс в избранное." : activeFlights.length === 0 && feedMode === "live" ? "Показываем только проверенные актуальные предложения. Источники обновляются автоматически." : "Измените город вылета или страну."}</p>
+                <p>{tab === "mine" ? "Добавьте понравившийся рейс в избранное." : activeFlights.length === 0 && feedMode === "live" ? "Свежие объявления появятся здесь автоматически." : feedMode === "error" ? "Проверяем источники повторно." : "Измените город вылета или страну."}</p>
                 <button onClick={() => { setCity("Все"); setCountry("Все"); setTab("all"); }}>Показать все рейсы</button>
               </section>
             )}
@@ -778,15 +845,15 @@ export default function Prototype() {
                 : <span className="destination-placeholder" aria-hidden="true">{countryFor(selected.to).flag}</span>}
               <div><strong>{flightRoute(selected)}</strong><span><PaperPlaneIcon /> {selected.airline || "Авиакомпания уточняется"}</span><span><CalendarIcon /> {flightDate(selected)} | {flightNights(selected)}</span><b>{displayPrice(selected.price)}</b></div>
             </article>
-            <div className="booking-offer-meta">Опубликовано {publishedLabel(selected)} · {urgency(selected)} · доступно ещё {expiryLabel(selected, nowTick)}</div>
+            <div className="booking-offer-meta">Опубликовано {publishedLabel(selected)} · {urgency(selected)} · цену и места уточнит менеджер</div>
             <section className="chat-message booking-intro"><strong>Отличный выбор! ✈️</strong><span>Заполните, пожалуйста, данные<br />для оформления заявки.</span></section>
             <form className="booking-form" onSubmit={submitApplication}>
-              <label><span><PersonIcon />Количество пассажиров</span><select value={passengers} onChange={event => { const total = Number(event.target.value); const nextAdults = Math.min(adults, total); setPassengers(total); setAdults(nextAdults); setChildren(total - nextAdults); }}>{Array.from({ length: 8 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}</select></label>
+              <label><span><PersonIcon />Количество пассажиров</span><select value={passengers} onChange={event => { const total = Number(event.target.value); const nextAdults = Math.min(adults, total); setPassengers(total); setAdults(nextAdults); setChildren(total - nextAdults); }}>{Array.from({ length: passengerLimit(selected) }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}</select></label>
               <label><span><PersonIcon />Взрослые</span><select value={adults} onChange={event => { const count = Number(event.target.value); setAdults(count); setChildren(passengers - count); }}>{Array.from({ length: passengers }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}</select></label>
               <label><span><PersonIcon />Дети</span><select value={children} onChange={event => { const count = Number(event.target.value); setChildren(count); setAdults(passengers - count); }}>{Array.from({ length: passengers }, (_, index) => <option key={index} value={index}>{index}</option>)}</select></label>
               <label><span><PersonIcon />Ваше имя</span><input required autoComplete="name" value={customerName} onChange={event => setCustomerName(event.target.value)} placeholder="Как к вам обращаться" /></label>
               <label><span>☎ Номер телефона</span><input required type="tel" autoComplete="tel" inputMode="tel" value={customerPhone} onChange={event => setCustomerPhone(event.target.value)} placeholder="+7 777 123 45 67" /></label>
-              <button className="green-button submit-button" type="submit">Отправить заявку</button>
+              <button className="green-button submit-button" disabled={checking} type="submit">{checking ? "Проверяем рейс…" : "Отправить заявку"}</button>
             </form>
             {applicationPrepared && <div className="application-success"><strong>✅ Заявка подготовлена!</strong><span>Подтвердите отправку сообщения в WhatsApp. После этого менеджер свяжется с вами.</span></div>}
             <div className="booking-actions">
@@ -795,7 +862,7 @@ export default function Prototype() {
               <button onClick={() => void shareFlight(selected)}><Share1Icon />Поделиться</button>
             </div>
             <p className="manager-contact">Менеджер компании: {MANAGER_PHONE_DISPLAY}</p>
-            <p className="revalidate-note">Перед оформлением менеджер повторно подтвердит цену и наличие.</p>
+            <p className="revalidate-note">Проверим объявление перед переходом в WhatsApp. Наличие мест и цену подтвердит менеджер.</p>
           </main>
         )}
 
@@ -836,7 +903,7 @@ export default function Prototype() {
                 </section>
 
                 <section className="admin-kpis">
-                  <div><span>Активные рейсы</span><strong>{activeFlights.length}</strong><small>{feedMode === "live" ? "данные актуальны" : "резервный режим"}</small></div>
+                  <div><span>Активные рейсы</span><strong>{activeFlights.length}</strong><small>{feedMode === "live" ? "свежие объявления" : "нет свежих данных"}</small></div>
                   <div><span>Правила цен</span><strong>{pricingConfig?.rules.filter(rule => rule.enabled).length || 0}</strong><small>активных</small></div>
                   <div><span>Синхронизация</span><strong>{adminSyncRunning ? "…" : "✓"}</strong><small>{adminSyncRunning ? "идёт сейчас" : "готово"}</small></div>
                 </section>
