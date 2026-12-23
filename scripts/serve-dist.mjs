@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
+import { createInventory } from "./booking-check.mjs";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { loadPricingConfig, savePricingConfig } from "./pricing-engine.mjs";
 import { createTelegramRuntime } from "./telegram-bot.mjs";
@@ -16,6 +17,7 @@ const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 const root = fileURLToPath(new URL("../dist/client/", import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const pricingPath = process.env.PRICING_RULES_PATH || "/data/pricing-rules.json";
+const inventory = createInventory({ pricingPath });
 const adminToken = String(process.env.ADMIN_PRICING_TOKEN || "");
 const adminTelegramIds = parseAdminTelegramIds(process.env.ADMIN_TELEGRAM_IDS);
 const syncIntervalMinutes = Math.max(5, Number(process.env.SYNC_INTERVAL_MINUTES || 15));
@@ -60,7 +62,12 @@ const contentTypes = {
 };
 
 function safePath(urlPath) {
-  const decoded = decodeURIComponent(urlPath.split("?")[0] || "/");
+  let decoded;
+  try {
+    decoded = decodeURIComponent(urlPath.split("?")[0] || "/");
+  } catch {
+    return null;
+  }
   const clean = normalize(decoded).replace(/^([/\\])+/, "");
   if (clean.startsWith("..")) return null;
   return join(root, clean || "index.html");
@@ -156,9 +163,10 @@ function runFlightSync(reason = "scheduled") {
       SOURCE_STATUS_PATH: sourceStatusPath,
       SYNC_REASON: reason
     },
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "pipe", "pipe", "ipc"]
   });
 
+  child.on("message", snapshot => inventory.replace(snapshot));
   child.stdout.on("data", chunk => process.stdout.write("[flight-sync] " + chunk));
   child.stderr.on("data", chunk => process.stderr.write("[flight-sync] " + chunk));
 
@@ -264,6 +272,27 @@ async function publicationStatusSnapshot(now = new Date()) {
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || "/", "http://localhost");
+
+  // Do not serve the build-time GitHub snapshot during startup or an outage.
+  if (safePath(url.pathname) === join(root, "flights.json")) {
+    sendJson(res, 200, inventory.active());
+    return;
+  }
+  if (url.pathname === "/api/flights/check") {
+    const id = url.searchParams.get("id");
+    if (req.method !== "GET" || !/^[a-f0-9]{16}$/.test(id || "")) {
+      sendJson(res, 400, { available: false });
+      return;
+    }
+    try {
+      const verified = await inventory.check(id);
+      const offer = verified ? inventory.active().flights.find(item => item.id === id) : undefined;
+      sendJson(res, 200, { available: Boolean(offer), offer });
+    } catch {
+      sendJson(res, 503, { error: "verification_unavailable" });
+    }
+    return;
+  }
 
   // Railway's own healthcheck points at /health with restartPolicy ALWAYS, so
   // this endpoint answers 200 whenever the process is alive. A stale publisher

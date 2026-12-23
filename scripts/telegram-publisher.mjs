@@ -151,9 +151,9 @@ function buildReplyMarkup({ managerPhone, publicAppUrl }) {
   if (phone) {
     return {
       inline_keyboard: [[{
-        text: "🎫 Купить билет",
+        text: "🎫 Уточнить наличие",
         url: "https://wa.me/" + phone + "?text=" + encodeURIComponent(
-          "Здравствуйте! Хочу купить билет на чартерный рейс из публикации."
+          "Здравствуйте! Подскажите, пожалуйста, актуальную цену и наличие мест на рейс из публикации."
         )
       }]]
     };

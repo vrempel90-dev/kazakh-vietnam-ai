@@ -153,7 +153,7 @@ function ingest(posts) {
     flights,
     policy,
     validation,
-    publishable: reconcileLifecycle(validation.verified, null, NOW, 24)
+    publishable: reconcileLifecycle(validation.verified, NOW, 24)
   };
 }
 

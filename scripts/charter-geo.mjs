@@ -232,6 +232,33 @@ const COUNTRY_BY_CODE = new Map(
   COUNTRIES.map(([code, name, nameEn, flag]) => [code, { code, name, nameEn, flag }])
 );
 
+// Supplier departure clocks are local to the origin airport. Use IANA zones
+// so daylight-saving transitions follow the date of travel.
+const ORIGIN_ZONES = {
+  KZ: "Asia/Almaty", VN: "Asia/Ho_Chi_Minh", TH: "Asia/Bangkok", MY: "Asia/Kuala_Lumpur",
+  KR: "Asia/Seoul", CN: "Asia/Shanghai", JP: "Asia/Tokyo", SG: "Asia/Singapore",
+  ID: "Asia/Jakarta", TR: "Europe/Istanbul", EG: "Africa/Cairo", AE: "Asia/Dubai",
+  QA: "Asia/Qatar", SA: "Asia/Riyadh", BH: "Asia/Bahrain", OM: "Asia/Muscat",
+  JO: "Asia/Amman", MV: "Indian/Maldives", LK: "Asia/Colombo", IN: "Asia/Kolkata",
+  NP: "Asia/Kathmandu", PH: "Asia/Manila", GE: "Asia/Tbilisi", AZ: "Asia/Baku",
+  AM: "Asia/Yerevan", KG: "Asia/Bishkek", UZ: "Asia/Tashkent", TJ: "Asia/Dushanbe",
+  RU: "Europe/Moscow", BY: "Europe/Minsk", HU: "Europe/Budapest", RS: "Europe/Belgrade",
+  ME: "Europe/Podgorica", GR: "Europe/Athens", BG: "Europe/Sofia", IT: "Europe/Rome",
+  DE: "Europe/Berlin", ES: "Europe/Madrid", FR: "Europe/Paris", CZ: "Europe/Prague",
+  AT: "Europe/Vienna", PL: "Europe/Warsaw", NL: "Europe/Amsterdam", GB: "Europe/London",
+  CY: "Asia/Nicosia", TN: "Africa/Tunis", MA: "Africa/Casablanca", TZ: "Africa/Dar_es_Salaam",
+  SC: "Indian/Mahe", MU: "Indian/Mauritius"
+};
+const AIRPORT_ZONES = {
+  DPS: "Asia/Makassar", TFS: "Atlantic/Canary", TFN: "Atlantic/Canary",
+  SVX: "Asia/Yekaterinburg", OVB: "Asia/Novosibirsk", KJA: "Asia/Krasnoyarsk"
+};
+
+export function originTimeZone(from) {
+  const city = resolveCity(from);
+  return city && (AIRPORT_ZONES[city.iata[0]] || ORIGIN_ZONES[city.country.code]);
+}
+
 /**
  * Decodes the HTML entities t.me puts in post text.
  *

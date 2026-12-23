@@ -147,6 +147,8 @@ export async function runTelegramPublication({
   logger = console
 } = {}) {
   const timeZone = env?.TELEGRAM_PUBLISH_TIMEZONE || "Asia/Almaty";
+  flights = flights.filter(flight => !flight.cachedFallback
+    && (flight.expiresAt === undefined || Date.parse(flight.expiresAt) > now.getTime()));
   const schedule = resolvePublicationWindow(now, { timeZone });
 
   const base = {

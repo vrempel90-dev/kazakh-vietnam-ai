@@ -91,7 +91,7 @@ test("sendMessage posts HTML with a preview-free body and a buy button", async (
   assert.equal(calls[0].body.chat_id, "@channel");
   assert.equal(calls[0].body.parse_mode, "HTML");
   assert.equal(calls[0].body.disable_web_page_preview, true);
-  assert.equal(calls[0].body.reply_markup.inline_keyboard[0][0].text, "🎫 Купить билет");
+  assert.equal(calls[0].body.reply_markup.inline_keyboard[0][0].text, "🎫 Уточнить наличие");
   assert.ok(calls[0].body.reply_markup.inline_keyboard[0][0].url.startsWith("https://wa.me/77007772414?text="));
 });
 

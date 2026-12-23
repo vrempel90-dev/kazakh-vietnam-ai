@@ -305,3 +305,10 @@ test("an inbound round trip retains its actual origin and a verified departure c
   assert.match(text, /вылет 21:15/);
   assert.match(text, /29\.10/);
 });
+
+test("digest shows supplier publication times in Almaty, independent of refresh time", () => {
+  const flights = vietnam.slice(0, 2).map((f, i) => ({ ...f, publishedAt: "2026-10-12T0" + (i + 3) + ":10:00Z" }));
+  const digest = buildCountryDigests(flights, { now: NOW }).digests[0];
+  assert.ok(digest.text.includes("Объявления от 12.10.2026 08:10 – 12.10.2026 09:10 (Алматы)"));
+  assert.equal(digest.contentHash, buildCountryDigests(flights, { now: new Date(+NOW + 900000) }).digests[0].contentHash);
+});

@@ -111,10 +111,18 @@ export function summarizeRecentCharterMessages(messages, {
   let parsedOffers = 0;
   let lastPostAt = null;
   const offers = [];
+  const withdrawals = [];
   const cutoff = now.getTime() - Math.max(1, maxPostAgeDays) * 86400000;
 
   for (const message of Array.isArray(messages) ? messages : []) {
-    const text = String(message?.message || message?.text || "").trim();
+    let text = String(message?.message || message?.text || "");
+    for (const entity of [...(message?.entities || [])].sort((a, b) => b.offset - a.offset)) {
+      if (entity.className !== "MessageEntityStrike") continue;
+      const end = entity.offset + entity.length;
+      text = text.slice(0, entity.offset) + text.slice(entity.offset, end)
+        .replace(/^(.+)/gm, "[withdrawn] $1") + text.slice(end);
+    }
+    text = text.trim();
     if (!text) continue;
 
     const dateValue = message?.date instanceof Date
@@ -129,6 +137,7 @@ export function summarizeRecentCharterMessages(messages, {
 
     const parsed = parseTelegramPost(text, {
       sourceId,
+      withdrawals,
       postId: Number(message?.id || 0) || null,
       postedAt: dateValue && !Number.isNaN(dateValue.getTime())
         ? dateValue.toISOString()
@@ -150,7 +159,8 @@ export function summarizeRecentCharterMessages(messages, {
     offerPosts,
     parsedOffers,
     lastPostAt: lastPostAt ? lastPostAt.toISOString() : null,
-    offers
+    offers,
+    withdrawals
   };
 }
 
@@ -194,20 +204,22 @@ async function saveCache(path, payload) {
  * limit, which then dropped the publisher's own diagnostics.
  */
 export function channelSummaries(sources) {
-  return (sources || []).map(({ offers, ...meta }) => ({
+  return (sources || []).map(({ offers, withdrawals: _withdrawals, ...meta }) => ({
     ...meta,
     offers: Array.isArray(offers) ? offers.length : 0
   }));
 }
 
-function cacheSources(cache) {
+function cacheSources(cache, live = false) {
   return (cache?.sources || [])
     .map(item => {
       const handle = cleanHandle(item?.handle);
       if (!handle || OWN_CHANNELS.has(handle)) return null;
       return {
         ...sourceFromHandle(handle),
-        prefetchedOffers: Array.isArray(item?.offers) ? item.offers : [],
+        // A cached lookup can supply channel names, never seat availability.
+        prefetchedOffers: live ? item.offers || [] : [],
+        prefetchedWithdrawals: live ? item.withdrawals || [] : [],
         discovery: {
           subscribers: Number(item?.subscribers || 0),
           offerPosts: Number(item?.offerPosts || 0),
@@ -458,6 +470,7 @@ export async function discoverLargeTelegramSources({
         parsedOffers: item.parsedOffers,
         lastPostAt: item.lastPostAt,
         matchedQueries: [...(item.matchedQueries || [])],
+        withdrawals: item.withdrawals || [],
         offers: Array.isArray(item.offers) ? item.offers : []
       }));
 
@@ -469,7 +482,7 @@ export async function discoverLargeTelegramSources({
     await saveCache(config.cachePath, payload);
 
     return {
-      sources: cacheSources(payload),
+      sources: cacheSources(payload, true),
       status: {
         id: "telegram_discovery",
         kind: "telegram_session_discovery",

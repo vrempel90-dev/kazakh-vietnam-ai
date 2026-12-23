@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { resolveCity } from "./charter-geo.mjs";
-import { localDayOffset } from "./telegram-schedule.mjs";
+import { localClock, localDayOffset } from "./telegram-schedule.mjs";
+import { freshPost } from "./offer-lifecycle.mjs";
 
 const AIRLINES = [
   "Air Astana", "Эйр Астана", "SCAT", "Scat", "VietJet Air", "Вьетжет Эйр",
@@ -63,6 +64,10 @@ const MONTHS = {
 function decodeHtml(value) {
   return String(value || "")
     .replace(/<br\s*\/?>/gi, "\n")
+    // Preserve the cancellation (including multiline strikes) through HTML
+    // cleanup. A crossed-out price must never become a normal fare.
+    .replace(/<(s|strike|del)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, tag, body) =>
+      body.split("\n").map(row => row.trim() ? " [withdrawn] " + row : row).join("\n"))
     .replace(/<[^>]+>/g, "")
     .replace(/&(?:nbsp|#160);/gi, " ")
     .replace(/&(?:gt|#62|#x3e);/gi, ">")
@@ -391,11 +396,10 @@ export function parseRouteLine(line, { allowBracketed = true } = {}) {
 }
 
 function inferYear(day, month, now) {
-  let year = now.getUTCFullYear();
-  const candidate = new Date(Date.UTC(year, month - 1, day, 12));
-  const diffDays = (candidate.getTime() - now.getTime()) / 86400000;
-  if (diffDays < -7) year += 1;
-  return year;
+  const [year, currentMonth] = localClock(now).date.split("-").map(Number);
+  // A January list posted in December crosses the year. An expired fare
+  // earlier this month does not turn into next year's inventory.
+  return month < currentMonth && currentMonth - month >= 6 ? year + 1 : year;
 }
 
 function toIso(day, month, explicitYear, now) {
@@ -490,9 +494,22 @@ function detectOfferAirlineCode(value) {
 }
 
 
+// Require explicit status markers. A missing seat count is not zero, and
+// "10 мест" must not be mistaken for "0 мест".
+const CLOSED = new RegExp([
+  /\[withdrawn\]|❌|⛔|🚫/,
+  /(?<!\p{L})(?:рас)?продан[оыа]?(?!\p{L})/,
+  /(?:мест[ао]?|билетов|кресел)\s*[:—–-]?\s*(?:нет|закончились|0(?!\d))/,
+  /нет\s+(?:свободных\s+)?(?:мест|билет|кресел)|(?<!\d)0\s*(?:мест|кресел|билет)|\(\s*0\s*\)/,
+  /(?<!\p{L})стоп(?:\s*[- ]?\s*(?:продаж[аи]?|сейл))?(?!\p{L})/,
+  /(?:продаж[аи]|бронь|бронирование)\s+(?:закрыт[оаы]|остановлен[оаы])|закрыто|недоступн[оыа]?/,
+  /отмен[её]н[аоы]?|отмена рейса|снят[оыа]?\s+с\s+продаж[и]?|не\s*актуальн[аоы]?/,
+  /sold[\s-]*out|stop[\s-]*sales?|no\s+seats|cancell?ed|орын\s+жоқ|сатылып\s+кетті/
+].map(pattern => pattern.source).join("|"), "iu");
+
 export function parseOfferLine(line, now) {
   const text = String(line || "").replace(/\u00a0/g, " ").trim();
-  if (!text || /\$|\busd\b|\beur\b|€|₽|\bруб/iu.test(text)) return null;
+  if (!text || CLOSED.test(text) || /\$|\busd\b|\beur\b|€|₽|\bруб/iu.test(text)) return null;
 
   let departureDate = null;
   let returnDate = null;
@@ -629,11 +646,14 @@ export function parseTelegramPost(text, {
   postId = null,
   postedAt = null,
   now = new Date(),
+  withdrawals = [],
   dropped = null
 } = {}) {
   const lines = String(text || "").split("\n").map(line => line.trim()).filter(Boolean);
   if (/\$|\busd\b|\beur\b|€|₽|\bруб/iu.test(String(text || ""))) return [];
 
+  // Anchor implicit years to publication, including December posts read in January.
+  const reference = Number.isFinite(Date.parse(postedAt)) ? new Date(postedAt) : now;
   const offers = [];
   const carrierLegend = extractCarrierLegend(lines);
   let route = null;
@@ -645,6 +665,9 @@ export function parseTelegramPost(text, {
   let routeOfferCount = 0;
   let pendingDeparture = null;
   let pendingReturn = null;
+  let routeClosed = false;
+  let postClosed = false;
+  let lastOffer = null;
 
   const note = (reason, parsed) => {
     if (!Array.isArray(dropped)) return;
@@ -659,7 +682,20 @@ export function parseTelegramPost(text, {
     });
   };
 
+  const withdraw = parsed => {
+    note("SALE_CLOSED", parsed);
+    if (route && parsed?.departureDate) {
+      withdrawals.push({
+        ...route, sourceId, postId, postedAt, departureDate: parsed.departureDate,
+        returnDate: parsed.returnDate || null, trip: parsed.returnDate ? "RT" : tripHint,
+        airlineCode: parsed.airlineCode || airlineCodeFromName(routeAirline) || null
+      });
+    }
+    pendingDeparture = pendingReturn = lastOffer = null;
+  };
+
   const appendOffer = parsed => {
+    if (routeClosed || postClosed) return withdraw(parsed);
     if (!route || !parsed?.departureDate || !parsed?.price) {
       note(route ? "INCOMPLETE_OFFER_LINE" : "OFFER_WITHOUT_ROUTE", parsed);
       return;
@@ -695,6 +731,7 @@ export function parseTelegramPost(text, {
 
     const offer = {
       sourceId,
+      postId,
       externalId: "",
       from: effectiveRoute.from,
       to: effectiveRoute.to,
@@ -717,12 +754,17 @@ export function parseTelegramPost(text, {
     };
     offer.externalId = stableExternalId(sourceId, postId, offers.length, offer);
     offers.push(offer);
+    lastOffer = offer;
     routeOfferCount += 1;
   };
 
   for (const line of lines) {
-    const maybeRoute = parseRouteLine(line);
+    const closed = CLOSED.test(line);
+    const clean = closed ? line.replaceAll(new RegExp(CLOSED, "giu"), " ").trim() : line;
+    const maybeRoute = parseRouteLine(clean);
     if (maybeRoute) {
+      routeClosed = closed;
+      lastOffer = null;
       const firstRoute = route === null;
       route = maybeRoute;
       tripHint = maybeRoute.trip;
@@ -737,6 +779,34 @@ export function parseTelegramPost(text, {
       continue;
     }
 
+    if (closed) {
+      const inline = clean.match(/^(.+?)\s+(?=\d{1,2}[./]\d{1,2})/u);
+      const inlineRoute = inline && parseRouteLine(inline[1]);
+      if (inlineRoute) {
+        route = inlineRoute;
+        tripHint = route.trip;
+        routeAirline = null;
+        pendingReturn = null;
+      }
+      const parsed = parseOfferLine(clean, reference);
+      const date = parsed?.departureDate || dateFromText(clean, reference) || pendingDeparture;
+      if (date) {
+        withdraw(parsed || { departureDate: date, returnDate: pendingReturn, airlineCode: detectOfferAirlineCode(clean) });
+      } else if (lastOffer && !/(?:все|всё)\s+(?:билет|мест|продан|распродан)/iu.test(line)) {
+        // A status on its own line belongs to the fare just above it.
+        offers.pop();
+        withdraw(lastOffer);
+      } else {
+        if (route) routeClosed = true;
+        else postClosed = true;
+        while (route && offers.at(-1)?.from === route.from && offers.at(-1)?.to === route.to) {
+          withdraw(offers.pop());
+        }
+        withdraw(null);
+      }
+      continue;
+    }
+
     // A route-looking but unresolved heading must not lend its prices to
     // the preceding route. Hold those rows for review instead of inventing
     // a Phuket → Almaty (or reverse) offer using an earlier heading.
@@ -744,6 +814,7 @@ export function parseTelegramPost(text, {
       && /(?:->|→|⟶|➡|➔|⇄|⇆|↔|»)|\s+[—–-]\s+/u.test(line)
       && !/\d|₸|тенге|багаж|ручн(?:ая|ой)\s+клад|airline/iu.test(line)) {
       route = null;
+      lastOffer = null;
       tripHint = "OW";
       pendingDeparture = null;
       pendingReturn = null;
@@ -767,7 +838,7 @@ export function parseTelegramPost(text, {
     if (/\b(?:RT|туда[ -]?(?:и\s*)?обратно|т\/о)\b/iu.test(line)) tripHint = "RT";
     if (/\b(?:OW|в одну сторону)\b/iu.test(line)) tripHint = "OW";
 
-    const parsed = parseOfferLine(line, now);
+    const parsed = parseOfferLine(line, reference);
     if (parsed) {
       if (route) appendOffer(parsed);
       else note("OFFER_WITHOUT_ROUTE", parsed);
@@ -776,12 +847,12 @@ export function parseTelegramPost(text, {
       continue;
     }
 
-    const compact = compactRangeFromText(line, now);
+    const compact = compactRangeFromText(line, reference);
     if (compact?.[0]) {
       pendingDeparture = compact[0];
       pendingReturn = compact[1] || null;
     } else {
-      const oneDate = dateFromText(line, now);
+      const oneDate = dateFromText(line, reference);
       if (oneDate && !priceFromText(line)) pendingDeparture = oneDate;
     }
 
@@ -803,14 +874,6 @@ export function parseTelegramPost(text, {
   return offers;
 }
 
-function isWithinTtl(postedAt, now, ttlHours) {
-  if (!postedAt) return true;
-  const stamp = new Date(postedAt);
-  if (Number.isNaN(stamp.getTime())) return true;
-  const ageMs = now.getTime() - stamp.getTime();
-  return ageMs >= -3600000 && ageMs <= ttlHours * 3600000;
-}
-
 async function fetchPage(url, fetchImpl, timeoutMs) {
   const response = await fetchImpl(url, {
     headers: {
@@ -827,7 +890,7 @@ async function fetchPage(url, fetchImpl, timeoutMs) {
 export async function fetchTelegramSourceOffers({
   source,
   now = new Date(),
-  ttlHours = 24,
+  ttlHours = 12,
   maxPages = 6,
   timeoutMs = 15000,
   fetchImpl = fetch,
@@ -857,7 +920,9 @@ export async function fetchTelegramSourceOffers({
     const ids = posts.map(post => post.id).filter(Number.isInteger);
     if (!ids.length) break;
     const oldestId = Math.min(...ids);
-    pageUrl = "https://t.me/s/" + source.handle + "?before=" + oldestId;
+    const next = "https://t.me/s/" + source.handle + "?before=" + oldestId;
+    if (next === pageUrl) break;
+    pageUrl = next;
   }
 
   let postsRead = 0;
@@ -865,9 +930,10 @@ export async function fetchTelegramSourceOffers({
   let skippedAuto = 0;
   const offers = [];
   const dropped = [];
+  const withdrawals = [];
 
   for (const post of allPosts.values()) {
-    if (!isWithinTtl(post.postedAt, now, ttlHours)) {
+    if (!freshPost(post.postedAt, now, ttlHours)) {
       skippedOld += 1;
       continue;
     }
@@ -880,6 +946,7 @@ export async function fetchTelegramSourceOffers({
       sourceId: source.id,
       postId: post.id,
       postedAt: post.postedAt,
+      withdrawals,
       now,
       dropped
     }));
@@ -892,6 +959,8 @@ export async function fetchTelegramSourceOffers({
 
   return {
     offers,
+    withdrawals,
+    postIds: [...allPosts.values()].map(post => post.id).filter(Number.isInteger),
     dropped,
     status: {
       id: source.id,

@@ -187,8 +187,8 @@ test("a cached discovery run keeps parsed offers out of the run log", async () =
   });
 
   assert.equal(result.status.status, "cache");
-  // The sources themselves still carry the offers for the sync to ingest.
-  assert.equal(result.sources[0].prefetchedOffers.length, 400);
+  assert.equal(result.sources[0].handle, "partner");
+  assert.equal(result.sources[0].prefetchedOffers.length, 0, "cached fares cannot resurrect deleted posts");
 
   // The status is what gets printed and persisted as diagnostics.
   const printed = JSON.stringify(result.status);
